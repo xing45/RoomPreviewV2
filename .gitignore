@@ -1,0 +1,7 @@
+bin/
+obj/
+artifacts/
+archive/
+*.log
+*.user
+.vs/

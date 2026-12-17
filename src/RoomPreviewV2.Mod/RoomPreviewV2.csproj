@@ -1,0 +1,101 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net6.0</TargetFramework>
+    <AssemblyName>RoomPreviewV2</AssemblyName>
+    <RootNamespace>RoomPreview</RootNamespace>
+    <Nullable>disable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <CheckEolTargetFramework>false</CheckEolTargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- Game install folder that contains MelonLoader\ and gogh_Data\.
+         Resolution order: -p:GameDir=...  >  environment variable GOGH_GAME_DIR  >  default Steam path. -->
+    <GameDir Condition="'$(GameDir)' == '' and '$(GOGH_GAME_DIR)' != ''">$(GOGH_GAME_DIR)</GameDir>
+    <GameDir Condition="'$(GameDir)' == ''">$(MSBuildProgramFiles32)\Steam\steamapps\common\gogh Focus with Your Avatar</GameDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Assets\T_AmbientMenu_Outside_3Button.png" LogicalName="RoomPreviewV2.Assets.T_AmbientMenu_Outside_3Button.png" />
+    <EmbeddedResource Include="Assets\T_Icon_WorkshopItem_Room_On.png" LogicalName="RoomPreviewV2.Assets.T_Icon_WorkshopItem_Room_On.png" />
+    <EmbeddedResource Include="Assets\T_UserIcon_BG_Circle.png" LogicalName="RoomPreviewV2.Assets.T_UserIcon_BG_Circle.png" />
+    <EmbeddedResource Include="Assets\T_UserIcon_Dummy.png" LogicalName="RoomPreviewV2.Assets.T_UserIcon_Dummy.png" />
+    <EmbeddedResource Include="Assets\T_Icon_OtherUsersAvatar.png" LogicalName="RoomPreviewV2.Assets.T_Icon_OtherUsersAvatar.png" />
+    <EmbeddedResource Include="Assets\ShapeEditorBG.png" LogicalName="RoomPreviewV2.Assets.ShapeEditorBG.png" />
+    <EmbeddedResource Include="Assets\T_Button_Primary.png" LogicalName="RoomPreviewV2.Assets.T_Button_Primary.png" />
+    <EmbeddedResource Include="Assets\T_Button_Secondary.png" LogicalName="RoomPreviewV2.Assets.T_Button_Secondary.png" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\RoomPreviewV2.Core\*.cs" Link="Core\%(Filename).cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="MelonLoader">
+      <HintPath>$(GameDir)\MelonLoader\net6\MelonLoader.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="0Harmony">
+      <HintPath>$(GameDir)\MelonLoader\net6\0Harmony.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Il2CppInterop.Runtime">
+      <HintPath>$(GameDir)\MelonLoader\net6\Il2CppInterop.Runtime.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine">
+      <HintPath>$(GameDir)\MelonLoader\Il2CppAssemblies\UnityEngine.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.CoreModule">
+      <HintPath>$(GameDir)\MelonLoader\Il2CppAssemblies\UnityEngine.CoreModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.IMGUIModule">
+      <HintPath>$(GameDir)\MelonLoader\Il2CppAssemblies\UnityEngine.IMGUIModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Unity.InputSystem">
+      <HintPath>$(GameDir)\MelonLoader\Il2CppAssemblies\Unity.InputSystem.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.InputLegacyModule">
+      <HintPath>$(GameDir)\MelonLoader\Il2CppAssemblies\UnityEngine.InputLegacyModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.TextRenderingModule">
+      <HintPath>$(GameDir)\MelonLoader\Il2CppAssemblies\UnityEngine.TextRenderingModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.ImageConversionModule">
+      <HintPath>$(GameDir)\MelonLoader\Il2CppAssemblies\UnityEngine.ImageConversionModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Unity.TextMeshPro">
+      <HintPath>$(GameDir)\MelonLoader\Il2CppAssemblies\Unity.TextMeshPro.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.UI">
+      <HintPath>$(GameDir)\MelonLoader\Il2CppAssemblies\UnityEngine.UI.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.UIModule">
+      <HintPath>$(GameDir)\MelonLoader\Il2CppAssemblies\UnityEngine.UIModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Il2Cppmscorlib">
+      <HintPath>$(GameDir)\MelonLoader\Il2CppAssemblies\Il2Cppmscorlib.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Il2CppSystem">
+      <HintPath>$(GameDir)\MelonLoader\Il2CppAssemblies\Il2CppSystem.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Il2Cppcom.rlabrecque.steamworks.net">
+      <HintPath>$(GameDir)\MelonLoader\Il2CppAssemblies\Il2Cppcom.rlabrecque.steamworks.net.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+  <Target Name="GameDirCheck" BeforeTargets="BeforeBuild">
+    <Error Condition="!Exists('$(GameDir)\MelonLoader\net6\MelonLoader.dll')" Text="gogh + MelonLoader were not found under GameDir='$(GameDir)'. Pass -p:GameDir=&quot;path\to\gogh Focus with Your Avatar&quot; or set the GOGH_GAME_DIR environment variable." />
+  </Target>
+</Project>
