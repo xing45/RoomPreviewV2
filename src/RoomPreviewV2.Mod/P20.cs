@@ -9376,10 +9376,11 @@ namespace RoomPreview
 			try { SaveFileGuard.ShieldTick(true); } catch { }
 			try
 			{
-				bool editL = false, roomA = false, homeA = false, titleA = false, dlgL = false;
+				bool editL = false, roomA = false, homeA = false, titleA = false, dlgL = false, editA = false;
 				try
 				{
-					editL = GameBridge.IsEditSceneLoaded() || GameBridge.IsActiveScene("S_RoomEditScene");
+					editA = GameBridge.IsActiveScene("S_RoomEditScene");
+					editL = GameBridge.IsEditSceneLoaded() || editA;
 					roomA = GameBridge.IsActiveScene("S_RoomScene");
 					homeA = GameBridge.IsActiveScene("S_HomeScene");
 					titleA = GameBridge.IsActiveScene("S_TitleScene");
@@ -9406,7 +9407,11 @@ namespace RoomPreview
 						}
 						return;
 					}
-					if (!editL && !roomA)
+					// d326: IsEditSceneLoaded() can stay true after the edit was left (stale S_RoomEditScene loaded flag /
+					// FindEditSceneName) while the active scene is already S_HomeScene (23:49:55 host_left: home=1 room=0
+					// edit=1 for 34s -> title_push x33 -> own_return timeout). Active HomeScene + no active edit/room = left.
+					bool leftEdit = (!editL && !roomA) || (homeA && !roomA && !editA);
+					if (leftEdit)
 					{
 						if (homeA || titleA) { P20._ownRetStage = 2; P20._ownRetNextAt = DateTime.MinValue; }
 						return;
@@ -9479,7 +9484,27 @@ namespace RoomPreview
 				}
 				if (P20._ownRetStage == 3)
 				{
-					if (!roomA) return;
+					if (!roomA)
+					{
+						// d324: the move request pushed while the edit->title->home transition was still settling can be
+						// dropped by the game (2026-12-19 23:26 session: home=1 room=0 edit=0 for 34s until timeout).
+						// Re-select our slot and re-push the room request every 3s while sitting in HomeScene.
+						if (homeA && now >= P20._ownRetNextAt)
+						{
+							P20._ownRetNextAt = now.AddSeconds(3.0);
+							int sel3 = P20._ownRetSlot;
+							if (sel3 >= 0)
+							{
+								string sv3 = null, rv3 = null, re3 = null;
+								bool s3 = false, r3 = false;
+								try { s3 = GameBridge.SetSelectUserRoomIdDirect(sel3, out sv3); } catch { sv3 = "ex"; }
+								try { r3 = GameBridge.PushMoveToRoomRequest(out rv3, out re3); } catch { rv3 = "ex"; re3 = "ex"; }
+								GameBridge.Log("own_return retry_room select=" + sel3.ToString() + " select_ok=" + (s3 ? 1 : 0) + " via=" + (sv3 ?? "-") +
+									" push=" + (r3 ? 1 : 0) + " via2=" + (rv3 ?? "-") + (string.IsNullOrEmpty(re3) ? "" : " err=" + re3));
+							}
+						}
+						return;
+					}
 					if (now < P20._ownRetNextAt) return;
 					int placed = -1, handlers = -1;
 					try { placed = GameBridge.PlacedRoomObjectCount(out _); } catch { }

@@ -11,6 +11,7 @@ namespace RoomPreview
         private static DateTime _since = DateTime.MinValue;
         private static DateTime _tickAt = DateTime.MinValue;
         private static DateTime _idleLogAt = DateTime.MinValue;
+        private static DateTime _slowLogAt = DateTime.MinValue;
 
         public static bool Active => _mode == Mode.Hosting || _mode == Mode.Guesting;
         public static string Name
@@ -134,7 +135,11 @@ namespace RoomPreview
                     if (hasRx) rxAge = (DateTime.UtcNow - SnapP2P.LastRxAt).TotalSeconds;
                 }
                 catch { }
-                bool silent = el > 15.0 && (hasRx ? rxAge > 15.0 : true);
+                // d323: 15s -> 40s. 2026-12-19 21:58 session: host->guest RV2 frames stopped for 16s while the host was
+                // still alive and guest->host packets kept arriving (host rx_age_ms=250 at 22:01:09); the old 15s
+                // kick dropped the guest seconds before the next PATCH resend arrived.
+                double silentAfter = 40.0;
+                bool silent = el > silentAfter && (hasRx ? rxAge > silentAfter : true);
                 if (silent)
                 {
                     GameBridge.Log("peer_silent=1 rx_age=" + ((int)Math.Max(0.0, rxAge)).ToString() +
@@ -146,6 +151,12 @@ namespace RoomPreview
                     bool rxRecent = hasRx && rxAge >= 0.0 && rxAge < 10.0;
                     if (rxRecent) GameBridge.Log("watchdog_skip reason=rx_recent rt2_rx=" + SnapP2P.Rt2Count);
                     else ForceIdle("no_peer", lobbyId, hasPeer, el);
+                }
+                else if (hasPeer && hasRx && rxAge > 12.0 && DateTime.UtcNow >= _slowLogAt)
+                {
+                    _slowLogAt = DateTime.UtcNow.AddSeconds(5);
+                    GameBridge.Log("peer_slow rx_age=" + ((int)Math.Max(0.0, rxAge)).ToString() +
+                        " el=" + ((int)el).ToString() + " has_peer=" + (hasPeer ? 1 : 0));
                 }
             }
             else if (_mode == Mode.Exiting && el > 12.0) ForceIdle("exit_timeout", lobbyId, hasPeer, el);

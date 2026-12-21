@@ -98,10 +98,31 @@ namespace RoomPreview
         private static DateTime _nextLowFrameAt = DateTime.MinValue;
         private const int LowFrameIntervalMs = 40;
         private static bool _snapReceived;
+        // d324: guest engine initialized from the injected P3/RP2 room state (doc has host snapshot records).
+        // Local edits may be emitted without waiting for the RV2 SNAP; RV2 SNAP still supplies epoch/rev authority
+        // and the HELLO loop keeps running while !_snapReceived.
+        private static bool _rp2SnapReady;
+        // d328: manual refresh (F9) + auto storm fallback.
+        private static bool _forceSnapApply;
+        private static DateTime _forceSnapUntil = DateTime.MinValue;
+        private static DateTime _manualKeyAt = DateTime.MinValue;
+        private static DateTime _lastAutoRefreshAt = DateTime.MinValue;
+        private static DateTime _updBurstStart = DateTime.MinValue;
+        private static int _updBurstN;
         private static bool _helloSeen;
         // d314: per-peer (keyed by remote SteamId string) HELLO/snapshot bookkeeping on the host.
         private static readonly HashSet<string> _helloSeenBy = new HashSet<string>(StringComparer.Ordinal);
         private static readonly Dictionary<string, DateTime> _lastSnapAtBy = new Dictionary<string, DateTime>(StringComparer.Ordinal);
+        // d323: per-peer rev vector + patch resend/ack state. A one-way relay stall (21:58 session: host->guest RV2
+        // frames lost for 16s while guest->host kept flowing) swallowed every host PATCH; host now re-sends patches
+        // from the guest's last reported REV until the guest acks a newer rev.
+        private static readonly Dictionary<string, int> _peerAckRev = new Dictionary<string, int>(StringComparer.Ordinal);
+        private static readonly Dictionary<string, DateTime> _resyncReplyAt = new Dictionary<string, DateTime>(StringComparer.Ordinal);
+        // d325: per-peer ack stall tracking (pumps with unchanged ack) -> fall back to a full SNAP instead of repeating patches.
+        private static readonly Dictionary<string, int> _peerAckLast = new Dictionary<string, int>(StringComparer.Ordinal);
+        private static readonly Dictionary<string, int> _peerAckStall = new Dictionary<string, int>(StringComparer.Ordinal);
+        private static DateTime _lastPatchResendAt = DateTime.MinValue;
+        private static DateTime _lastRevAckAt = DateTime.MinValue;
         private static DateTime _lastTimerSnapAt = DateTime.MinValue;
         // d313: host applied at least one remote OP in this edit scene. The game's native Save button is enabled
         // only when CanRoomEditUndo == RoomEditCommandHistory.CanUndo() (_currentUndoIndex.HasValue, RVA 0x12F0E10 /
@@ -137,6 +158,7 @@ namespace RoomPreview
         private static int _timerSnaps;
         private static int _helloTries;
         private static bool _addHoldLogged;
+        private static DateTime _addTimeoutLogAt = DateTime.MinValue;
         private static DateTime _lastHelloAt = DateTime.MinValue;
         private static DateTime _lastResyncReqAt = DateTime.MinValue;
         private static DateTime _watchSuppressUntil = DateTime.MinValue;
@@ -154,6 +176,8 @@ namespace RoomPreview
         private static readonly Dictionary<string, PeerIconEntry> _peerIcons = new Dictionary<string, PeerIconEntry>(StringComparer.Ordinal);
         private static string _sentIconHash = "";
         private static DateTime _iconLastLogAt = DateTime.MinValue;
+        private static DateTime _iconReqAt = DateTime.MinValue;
+        private static DateTime _iconReqLogAt = DateTime.MinValue;
         public static List<PeerIconView> GetPeerIcons()
         {
             var list = new List<PeerIconView>();
@@ -609,6 +633,7 @@ namespace RoomPreview
                 // caller NREs and the process crashes, d308 07:04:09). TryModUndoMove zeroes _currentUndoIndex and
                 // registers UndoGateRestore(newRRaw) so the original call no-ops and returns a completed UniTask.
                 if (TryModUndoMove(__instance)) return;
+                if (TryModUndoDelete(__instance)) return;
                 UndoProbeBegin("undo", __instance);
             }
             catch { }
@@ -809,6 +834,137 @@ namespace RoomPreview
             catch (Exception e)
             {
                 GameBridge.Log("mod_undo_move fail err=" + e.GetType().Name);
+                return false;
+            }
+        }
+
+
+        // d326: native undo of a DELETE command (DisplayClass19_0, b__5 = RestoreAsync) hangs the game's request
+        // loop exactly like the move undo did in d308 (23:47:11 session: undo_probe 15s stuck=1, furniture could be
+        // clicked/selected but not moved or placed afterwards). Take over on the guest: restore every deleted URD
+        // record from <>c__DisplayClass19_0.deletedRoomItemCaches (List<UserRoomItemPlacementData> @ +0x38) through
+        // the mod's own local/visual/sync path, do the history bookkeeping, then make the native UndoAsync call a no-op.
+        private static bool TryModUndoDelete(object inst)
+        {
+            try
+            {
+                if (!IsGuest) return false;
+                long p = inst == null ? 0 : GameBridge.PtrOf(inst);
+                if (p == 0) return false;
+                long ah = UndoProbeI64(p + 0x10);
+                if (ah == 0) return false;
+                long aIdxRaw = UndoProbeI64(ah + 0x18);
+                if ((aIdxRaw & 0xFF) == 0) return false;
+                int idx = (int)((aIdxRaw >> 32) & 0xFFFFFFFF);
+                long pCmd = UndoProbeI64(ah + 0x10);
+                if (pCmd == 0) return false;
+                int cnt = UndoProbeCount(pCmd);
+                if (idx < 0 || idx >= cnt) return false;
+                long cmdItems = UndoProbeI64(pCmd + 0x10);
+                if (cmdItems == 0) return false;
+                long top = UndoProbeI64(cmdItems + 0x20 + (long)idx * 8);
+                if (top == 0) return false;
+                long topDel = UndoProbeI64(top + 0x18);
+                if (topDel == 0) return false;
+                long tgt = UndoProbeI64(topDel + 0x20);
+                if (tgt == 0) return false;
+                string cls = UndoProbeClsName(tgt);
+                if (string.IsNullOrEmpty(cls) || cls.IndexOf("DisplayClass19_0", StringComparison.Ordinal) < 0) return false;
+
+                // ---- history bookkeeping (same net effect as a completed UndoAsync: rIdx-1, aIdx-1, shrink lists)
+                long rIdxRaw = UndoProbeI64(p + 0x18);
+                bool rhas = (rIdxRaw & 0xFF) != 0;
+                int rv = (int)((rIdxRaw >> 32) & 0xFFFFFFFF);
+                long newRRaw = rhas && rv - 1 >= 0 ? ((((long)(rv - 1)) << 32) | 1L) : 0L;
+                long newARaw = idx - 1 >= 0 ? ((((long)(idx - 1)) << 32) | 1L) : 0L;
+                Marshal.WriteInt64((IntPtr)(p + 0x18), newRRaw);
+                Marshal.WriteInt64((IntPtr)(ah + 0x18), newARaw);
+                ShrinkListLast(UndoProbeI64(p + 0x28));
+                ShrinkListLast(UndoProbeI64(ah + 0x20));
+
+                int restored = 0, tried = 0;
+                try
+                {
+                    long cacheList = UndoProbeI64(tgt + 0x38);
+                    int nCache = UndoProbeCount(cacheList);
+                    long items = cacheList != 0 ? UndoProbeI64(cacheList + 0x10) : 0;
+                    if (nCache > 0 && items != 0)
+                    {
+                        var recs = new List<PlacementRecord>();
+                        Type bt = null; try { bt = GameBridge.T("UserRoomItemPlacementData"); } catch { }
+                        for (int i = 0; i < nCache && i < 64; i++)
+                        {
+                            try
+                            {
+                                long ep = UndoProbeI64(items + 0x20 + (long)i * 8);
+                                if (ep == 0) continue;
+                                object obj = new Il2CppSystem.Object((IntPtr)ep);
+                                if (bt != null) { try { object typed = GameBridge.Retype(obj, bt); if (typed != null) obj = typed; } catch { } }
+                                PlacementRecord r = ReadUrdRecord(obj, false);
+                                if (r == null) continue;
+                                if (string.IsNullOrEmpty(r.Id)) r.Id = PlacementRecord.SanitizeId(IdOr(obj));
+                                if (string.IsNullOrEmpty(r.Id)) continue;
+                                r.Id = PlacementRecord.SanitizeId(r.Id);
+                                try
+                                {
+                                    PlacementRecord curDoc = Doc == null ? null : Doc.Get(r.Id);
+                                    if (curDoc != null)
+                                    {
+                                        r.CustomPayload = curDoc.CustomPayload ?? "";
+                                        r.CustomHash = curDoc.CustomHash ?? "-";
+                                        r.Rev = curDoc.Rev;
+                                    }
+                                }
+                                catch { }
+                                recs.Add(r);
+                            }
+                            catch { }
+                        }
+                        // parents first (deletedRoomItemCaches holds the deleted tree)
+                        for (int pass = 0; pass < 2; pass++)
+                        {
+                            for (int i = 0; i < recs.Count; i++)
+                            {
+                                PlacementRecord r = recs[i];
+                                if (r == null) continue;
+                                bool hasPar = !string.IsNullOrEmpty(r.ParentId) && recs.Exists(x => x != null && string.Equals(x.Id, r.ParentId, StringComparison.OrdinalIgnoreCase));
+                                if ((pass == 0) == hasPar) continue;
+                                tried++;
+                                string id = r.Id;
+                                try
+                                {
+                                    _localSubmitted.Remove(id);
+                                    _recentLocalDel.Remove(id);
+                                    _missingSince.Remove(id);
+                                    try { _localNewKey.Remove(id); _localNewSeenAt.Remove(id); } catch { }
+                                    _customCache[id] = r.CustomPayload ?? "";
+                                    AppliedOp a = new AppliedOp { Rev = 0, Seq = 0, ClientId = _clientId, Kind = OpKind.Add, Id = id, Result = r.Clone() };
+                                    ApplyPatchToGame(a, "mod_undo_delete");
+                                    _localSubmitted[id] = StructKey(r);
+                                    _localUpdAt[id] = DateTime.UtcNow;
+                                    EmitLocal(OpKind.Add, r, id, "mod_undo_delete");
+                                    restored++;
+                                }
+                                catch { }
+                            }
+                        }
+                    }
+                }
+                catch { }
+
+                _undoGateRestorePtr = p + 0x18;
+                _undoGateRestoreRaw = newRRaw;
+                _undoGateWhich = "undo_delete";
+                _undoGateRestoring = true;
+                try { Marshal.WriteInt64((IntPtr)(p + 0x18), 0); }
+                catch { _undoGateRestoring = false; _undoGateRestorePtr = 0; }
+                GameBridge.Log("mod_undo_delete ok=1 restored=" + restored + "/" + tried + " rIdx=" + (rhas && rv - 1 >= 0 ? (rv - 1).ToString() : "null") +
+                    " aIdx=" + (idx - 1 >= 0 ? (idx - 1).ToString() : "null") + " native=noop_restore=1");
+                return true;
+            }
+            catch (Exception e)
+            {
+                GameBridge.Log("mod_undo_delete fail err=" + e.GetType().Name);
                 return false;
             }
         }
@@ -1126,9 +1282,16 @@ namespace RoomPreview
             _epoch = "";
             _hostEpoch = "";
             _snapReceived = false;
+            _rp2SnapReady = false;
             _helloSeen = false;
             _helloSeenBy.Clear();
             _lastSnapAtBy.Clear();
+            _peerAckRev.Clear();
+            _resyncReplyAt.Clear();
+            _peerAckLast.Clear();
+            _peerAckStall.Clear();
+            _lastPatchResendAt = DateTime.MinValue;
+            _lastRevAckAt = DateTime.MinValue;
             _lastTimerSnapAt = DateTime.MinValue;
             _timerSnaps = 0;
             _rendered.Clear();
@@ -1209,7 +1372,7 @@ namespace RoomPreview
             catch { }
         }
 
-        public static void CtorProbe() { GameBridge.Log("v2_build=" + BuildSha8 + " proto=" + Protocol.Version + " engine=coredoc rel=d318"); }
+        public static void CtorProbe() { GameBridge.Log("v2_build=" + BuildSha8 + " proto=" + Protocol.Version + " engine=coredoc rel=d328"); }
         public static void DumpZoneListOnce() { }
         public static void PurgeClones() { }
         public static void NoteUnknownPrefix() { NoteUnknownPrefix(null); }
@@ -1587,6 +1750,7 @@ namespace RoomPreview
                 _guest.ApplySnapshot(snap);
                 _host = null;
                 _snapReceived = false;
+                _rp2SnapReady = true; // d324: doc already built from injected P3/RP2 room state
             }
             else
             {
@@ -1594,6 +1758,7 @@ namespace RoomPreview
                 _guest = null;
                 _epoch = RoomPreviewV2.Core.Ids.NewClientId();
                 _snapReceived = true; // host owns truth
+                _rp2SnapReady = true;
             }
             // adopt all items currently in URD as already present in scene
             foreach (PlacementRecord r in doc.Records) _rendered[r.Id] = r.Clone();
@@ -1772,6 +1937,13 @@ namespace RoomPreview
             if (!SessionGate.Active) return;
             string t = m.Type;
             if (t == "ICON") { HandleIconMessage(m, from); return; }
+            if (t == "ICONQ")
+            {
+                // d320: a peer reports it is missing our avatar (ICON lost on a stalled relay) -> send it to that peer.
+                ulong rq = PeerOf(from);
+                if (rq != 0) { try { SendLocalIconTo(rq, "req"); } catch { } }
+                return;
+            }
             if (!_engineInit) return;
             bool guest = IsGuest;
             if (t == "HELLO")
@@ -1819,13 +1991,38 @@ namespace RoomPreview
                 if (!guest) return;
                 Snapshot s; string e;
                 if (!Protocol.TrySnapshot(m, out s, out e)) { GameBridge.Log("v2_snap_bad err=" + e); return; }
+                bool forceSnap = (m.Get("mf", "") == "1") || (_forceSnapApply && DateTime.UtcNow <= _forceSnapUntil);
+                {
+                    // d326: a stale/duplicate SNAP must never roll the guest doc back. 23:47:22.780 PATCH rev=46 applied,
+                    // then SNAP rev=45 arrived and reset rev to 45 -> gap rev=47 local=45 -> repeated SNAPs (v2_snap_ok 83x).
+                    // d328: manual refresh (forceSnap: F9 RESYNC(-1) reply or host mf=1) bypasses both skips.
+                    string snapEp0 = m.Get("ep", "");
+                    bool sameEp0 = snapEp0.Length == 0 || _hostEpoch.Length == 0 || string.Equals(snapEp0, _hostEpoch, StringComparison.Ordinal);
+                    int curRev0 = _guest.Rev;
+                    if (sameEp0 && s.Rev < curRev0 && !forceSnap)
+                    {
+                        if (DateTime.UtcNow >= _logAt) { _logAt = DateTime.UtcNow.AddMilliseconds(200); GameBridge.Log("v2_snap_stale rev=" + s.Rev + " local=" + curRev0 + " ep=" + snapEp0); }
+                        _snapReceived = true; _rp2SnapReady = true;
+                        try { SendRevAck(true); } catch { }
+                        return;
+                    }
+                    if (sameEp0 && s.Rev == curRev0 && !forceSnap && string.Equals(s.Hash ?? "", _guest.Document.ContentHash() ?? "", StringComparison.Ordinal))
+                    {
+                        _snapReceived = true; _rp2SnapReady = true;
+                        try { SendRevAck(true); } catch { }
+                        return;
+                    }
+                }
                 if (!_guest.ApplySnapshot(s)) { GameBridge.Log("v2_snap_apply_fail"); return; }
+                bool wasForceSnap = forceSnap;
+                _forceSnapApply = false; _forceSnapUntil = DateTime.MinValue;
                 string snapEp = m.Get("ep", "");
                 if (_hostEpoch.Length > 0 && snapEp.Length > 0 && !string.Equals(snapEp, _hostEpoch, StringComparison.Ordinal))
                 {
                 }
                 _hostEpoch = snapEp;
                 _snapReceived = true;
+                _rp2SnapReady = true;
                     _watchSuppressUntil = DateTime.UtcNow.AddMilliseconds(900);
                 ReconcileFromDoc("snap");
                 // re-arm any still-unconfirmed local ops so they are resent right after the snapshot
@@ -1839,7 +2036,8 @@ namespace RoomPreview
                     }
                 }
                 catch { }
-                GameBridge.Log("v2_snap_ok rev=" + _guest.Rev + " count=" + _guest.Document.Count + " hash=" + _guest.Document.ContentHash());
+                GameBridge.Log("v2_snap_ok rev=" + _guest.Rev + " count=" + _guest.Document.Count + " hash=" + _guest.Document.ContentHash() + (wasForceSnap ? " force=1" : ""));
+                try { SendRevAck(true); } catch { }
                 return;
             }
             if (t == "OP")
@@ -1887,6 +2085,7 @@ namespace RoomPreview
                             " origin=" + a.ClientId + " self=" + _clientId + " fixed=" + (a.ParentFixed ? 1 : 0) +
                             " cascade=" + (a.CascadeIds == null ? 0 : a.CascadeIds.Count));
                     }
+                    try { SendRevAck(false); } catch { }
                 }
                 else if (o == PatchOutcome.Gap)
                 {
@@ -1926,16 +2125,57 @@ namespace RoomPreview
                 }
                 else
                 {
-                    GameBridge.Log("v2_resync since=" + since + " patches=" + patches.Count + " rev=" + _host.Rev + " to=" + SnapP2P.Hash8(fromPeer));
-                    for (int i = 0; i < patches.Count; i++) SendPatchTo(patches[i], fromPeer);
+                    string rkey = from ?? "";
+                    SetAckRev(rkey, since, true);
+                    DateTime lastRep;
+                    if (_resyncReplyAt.TryGetValue(rkey, out lastRep) && (DateTime.UtcNow - lastRep).TotalSeconds < 1.0)
+                    {
+                        // d323: duplicate RESYNCs arrive in bursts after a relay stall (5 in 3ms at 22:00:54.233);
+                        // one reply per peer per second prevents 20-frame PATCH bursts into an already jammed link.
+                        return;
+                    }
+                    _resyncReplyAt[rkey] = DateTime.UtcNow;
+                    if (patches.Count > 8)
+                    {
+                        // d325: 32-patch cap repeated forever while the guest sat at a gap (host log 23:20:04..23:22:04 n=32+).
+                        // A full SNAP realigns rev in one shot; pending guest ops survive ApplySnapshot.
+                        SendSnapshot("resync_bulk", fromPeer);
+                        GameBridge.Log("v2_resync since=" + since + " patches=" + patches.Count + " n=snap_bulk rev=" + _host.Rev + " to=" + SnapP2P.Hash8(fromPeer));
+                    }
+                    else
+                    {
+                        GameBridge.Log("v2_resync since=" + since + " patches=" + patches.Count + " rev=" + _host.Rev + " to=" + SnapP2P.Hash8(fromPeer));
+                        for (int i = 0; i < patches.Count && i < 8; i++) SendPatchTo(patches[i], fromPeer);
+                    }
                 }
                 return;
             }
             if (t == "REV")
             {
-                if (!guest) return;
                 int hrev = m.GetInt("rev", -1);
                 string hep = m.Get("ep", "");
+                if (!guest)
+                {
+                    // d323: guest reports its current rev. Host keeps per-peer ack rev and re-sends missing patches.
+                    ulong fromPeer = PeerOf(from);
+                    if (fromPeer == 0 || hrev < 0) return;
+                    string akey = from ?? "";
+                    SetAckRev(akey, hrev, true);
+                    if (hep.Length > 0 && _epoch.Length > 0 && hep != _epoch)
+                    {
+                        SendSnapshot("rev_epoch", fromPeer);
+                        return;
+                    }
+                    if (hrev < _host.Rev)
+                    {
+                        DateTime lastRep;
+                        if (_resyncReplyAt.TryGetValue(akey, out lastRep) && (DateTime.UtcNow - lastRep).TotalSeconds < 1.0) return;
+                        _resyncReplyAt[akey] = DateTime.UtcNow;
+                        ResendPatchesTo(fromPeer, hrev, "rev");
+                    }
+                    else if (hrev > _host.Rev) SendSnapshot("rev_ahead", fromPeer);
+                    return;
+                }
                 if (hrev == _guest.Rev && (hep.Length == 0 || hep == _hostEpoch)) return;
                 GameBridge.Log("v2_rev_mismatch host=" + hrev + " local=" + _guest.Rev + " hep=" + hep + " kep=" + _hostEpoch);
                 _lastResyncReqAt = DateTime.MinValue;
@@ -1988,10 +2228,15 @@ namespace RoomPreview
                     _helloSeen = false;
                             _lastTimerSnapAt = DateTime.MinValue;
                     _snapReceived = false;
+                    _rp2SnapReady = false;
                     _timerSnaps = 0;
                     _helloTries = 0;
                     _helloSeenBy.Clear();
                     _lastSnapAtBy.Clear();
+                    _peerAckRev.Clear();
+                    _resyncReplyAt.Clear();
+                    _peerAckLast.Clear();
+                    _peerAckStall.Clear();
                 }
                 GameBridge.Log("v2_peer_left why=" + (why ?? "-"));
             }
@@ -2008,6 +2253,10 @@ namespace RoomPreview
                 string key = peer.ToString();
                 _helloSeenBy.Remove(key);
                 _lastSnapAtBy.Remove(key);
+                _peerAckRev.Remove(key);
+                _resyncReplyAt.Remove(key);
+                _peerAckLast.Remove(key);
+                _peerAckStall.Remove(key);
                 try { _chunkByFrom.Remove(key); } catch { }
                 _peerIcons.Remove(who);
                 if (!IsGuest)
@@ -2199,6 +2448,116 @@ namespace RoomPreview
             SendRv2(pm, to);
         }
 
+        // ---------------- d323: rev ack + periodic PATCH re-send ----------------
+
+        private static int AckRevOf(string peerKey)
+        {
+            int r;
+            if (!string.IsNullOrEmpty(peerKey) && _peerAckRev.TryGetValue(peerKey, out r)) return r;
+            return 0;
+        }
+
+        private static void SetAckRev(string peerKey, int rev, bool allowLower)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(peerKey) || rev < 0) return;
+                int cur;
+                bool has = _peerAckRev.TryGetValue(peerKey, out cur);
+                if (!has || allowLower || rev > cur) _peerAckRev[peerKey] = rev;
+            }
+            catch { }
+        }
+
+        private static void SendRevAck(bool force)
+        {
+            try
+            {
+                if (!IsGuest || _guest == null) return;
+                DateTime now = DateTime.UtcNow;
+                if (!force && (now - _lastRevAckAt).TotalMilliseconds < 250.0) return;
+                _lastRevAckAt = now;
+                ProtocolMessage rv = new ProtocolMessage { Type = "REV" }
+                    .Set("rev", _guest.Rev.ToString(CultureInfo.InvariantCulture))
+                    .Set("ep", _hostEpoch ?? "");
+                SendRv2(rv);
+            }
+            catch { }
+        }
+
+        private static void ResendPatchesTo(ulong peer, int sinceRev, string why)
+        {
+            try
+            {
+                if (IsGuest || _host == null || peer == 0) return;
+                int rev = _host.Rev;
+                if (sinceRev < 0) sinceRev = 0;
+                if (sinceRev >= rev) return;
+                List<AppliedOp> patches = _host.PatchesSince(sinceRev);
+                if (patches == null)
+                {
+                    SendSnapshot("resend_" + why, peer);
+                    GameBridge.Log("v2_patch_resend to=" + SnapP2P.Hash8(peer) + " since=" + sinceRev + " rev=" + rev + " n=snap why=" + why);
+                    return;
+                }
+                if (patches.Count == 0) return;
+                if (patches.Count > 8)
+                {
+                    // d325: never truncate a large backlog at 32 patches (host log 22:00:04..22:02:04 n=32+ while ack stayed 14).
+                    SendSnapshot("resend_bulk_" + why, peer);
+                    GameBridge.Log("v2_patch_resend to=" + SnapP2P.Hash8(peer) + " since=" + sinceRev + " rev=" + rev + " n=snap_bulk why=" + why);
+                    return;
+                }
+                int n = 0;
+                for (int i = 0; i < patches.Count && i < 8; i++) { SendPatchTo(patches[i], peer); n++; }
+                GameBridge.Log("v2_patch_resend to=" + SnapP2P.Hash8(peer) + " since=" + sinceRev + " rev=" + rev + " n=" + n + " why=" + why);
+            }
+            catch { }
+        }
+
+        private static void PumpPatchResend()
+        {
+            try
+            {
+                if (IsGuest || _host == null || !_helloSeen) return;
+                DateTime now = DateTime.UtcNow;
+                if (now < _lastPatchResendAt.AddMilliseconds(2500)) return;
+                _lastPatchResendAt = now;
+                int rev = _host.Rev;
+                if (rev <= 0) return;
+                ulong[] peers = SnapP2P.PeerSnapshot();
+                if (peers == null || peers.Length == 0) return;
+                for (int i = 0; i < peers.Length; i++)
+                {
+                    ulong p = peers[i];
+                    if (p == 0) continue;
+                    string key = p.ToString();
+                    int ack = AckRevOf(key);
+                    if (rev <= ack) { _peerAckStall[key] = 0; _peerAckLast[key] = ack; continue; }
+                    int lastAck, stall;
+                    if (_peerAckLast.TryGetValue(key, out lastAck) && lastAck == ack)
+                    {
+                        _peerAckStall.TryGetValue(key, out stall);
+                        stall++;
+                    }
+                    else { stall = 0; lastAck = ack; }
+                    _peerAckLast[key] = ack;
+                    _peerAckStall[key] = stall;
+                    if (stall >= 3)
+                    {
+                        // d325: ack unchanged for 3 consecutive pumps -> per-patch retries are not getting through;
+                        // send one full SNAP to realign rev, then reset the stall counter.
+                        _peerAckStall[key] = 0;
+                        SendSnapshot("resend_stall", p);
+                        GameBridge.Log("v2_patch_resend to=" + SnapP2P.Hash8(p) + " since=" + ack + " rev=" + rev + " n=snap_stall why=pump");
+                        continue;
+                    }
+                    ResendPatchesTo(p, ack, "pump");
+                }
+            }
+            catch { }
+        }
+
         // d287: backoff for the guest's HELLO retries (was fixed 900ms -> 18 HELLOs in 16s on a slow link,
         // each answered by the host with a full SNAP + avatar => 176KB burst, d286 channel collapse).
         private static int HelloIntervalMs()
@@ -2234,6 +2593,8 @@ namespace RoomPreview
                     Snapshot s = _host.BuildSnapshot();
                 ProtocolMessage sm = Protocol.Snapshot(s);
                 sm.Set("ep", _epoch);
+                // d328: manual refresh SNAP carries mf=1 -> guests force-apply it (even same rev+hash) and reconcile.
+                if (!string.IsNullOrEmpty(why) && why.StartsWith("manual", StringComparison.Ordinal)) sm.Set("mf", "1");
                 SendRv2(sm, to);
                 GameBridge.Log("v2_snap_tx why=" + why + " rev=" + s.Rev + " count=" + s.Records.Count + " hash=" + s.Hash + " ep=" + _epoch + (to != 0 ? " to=" + SnapP2P.Hash8(to) : ""));
             }
@@ -2256,6 +2617,102 @@ namespace RoomPreview
             catch { return false; }
         }
 
+
+        // ---------------- d328: manual refresh (F9) + auto storm fallback ----------------
+
+        private static void ManualRefreshTick()
+        {
+            try
+            {
+                DateTime now = DateTime.UtcNow;
+                if (now < _manualKeyAt) return;
+                var kb = UnityEngine.InputSystem.Keyboard.current;
+                if (kb == null) return;
+                bool f9 = false;
+                try { f9 = kb.f9Key.wasPressedThisFrame; } catch { }
+                if (!f9) return;
+                _manualKeyAt = now.AddMilliseconds(800);
+                RequestManualRefresh("hotkey_f9", false);
+            }
+            catch { }
+        }
+
+        private static void NoteLocalUpdBurst(DateTime now)
+        {
+            try
+            {
+                if (_updBurstStart == DateTime.MinValue || (now - _updBurstStart).TotalSeconds > 10.0) { _updBurstStart = now; _updBurstN = 0; }
+                _updBurstN++;
+                if (_updBurstN < 240) return;
+                _updBurstN = 0; _updBurstStart = DateTime.MinValue;
+                int pend = _guest != null ? _guest.PendingCount : 0;
+                if (pend > 96 && (now - _lastAutoRefreshAt).TotalSeconds > 20.0)
+                {
+                    GameBridge.Log("v2_auto_refresh why=upd_storm n=240 pend=" + pend);
+                    RequestManualRefresh("upd_storm", true);
+                }
+            }
+            catch { }
+        }
+
+        private static void RequestManualRefresh(string why, bool auto)
+        {
+            try
+            {
+                if (!SessionGate.Active) { GameBridge.Log("v2_manual_refresh skip reason=inactive why=" + (why ?? "-")); return; }
+                DateTime now = DateTime.UtcNow;
+                if (auto)
+                {
+                    if ((now - _lastAutoRefreshAt).TotalSeconds < 15.0) return;
+                    _lastAutoRefreshAt = now;
+                }
+                if (IsGuest)
+                {
+                    if (_guest == null) { GameBridge.Log("v2_manual_refresh skip reason=no_guest why=" + (why ?? "-")); return; }
+                    int dropped = 0;
+                    try { dropped = _guest.ClearPendingUpdates(); } catch { }
+                    try
+                    {
+                        List<string> ks = new List<string>(_localSubmitted.Keys);
+                        for (int i = 0; i < ks.Count; i++)
+                        {
+                            string v;
+                            if (_localSubmitted.TryGetValue(ks[i], out v) && v != "<del>") _localSubmitted.Remove(ks[i]);
+                        }
+                    }
+                    catch { }
+                    _opLastSent.Clear();
+                    _opTries.Clear();
+                    _opPumpAt = DateTime.MinValue;
+                    _lastOpTimeoutResyncAt = DateTime.MinValue;
+                    _forceSnapApply = true;
+                    _forceSnapUntil = now.AddSeconds(6.0);
+                    // RESYNC with rev=-1: host.PatchesSince(-1) == null -> SendSnapshot("resync") = full live SNAP
+                    ProtocolMessage rm = Protocol.Resync(-1);
+                    rm.Set("ep", _hostEpoch ?? "");
+                    SendRv2(rm);
+                    GameBridge.Log("v2_manual_refresh role=guest why=" + (why ?? "-") + " auto=" + (auto ? 1 : 0) +
+                        " dropped_upd=" + dropped + " rev=" + _guest.Rev + " force_snap=1");
+                }
+                else
+                {
+                    try
+                    {
+                        List<string> keys = new List<string>(_peerAckRev.Keys);
+                        for (int i = 0; i < keys.Count; i++) _peerAckRev[keys[i]] = 0;
+                        _peerAckStall.Clear();
+                        _peerAckLast.Clear();
+                        _lastPatchResendAt = DateTime.MinValue;
+                    }
+                    catch { }
+                    SendSnapshot("manual_refresh", 0);
+                    GameBridge.Log("v2_manual_refresh role=host why=" + (why ?? "-") + " auto=" + (auto ? 1 : 0) +
+                        " rev=" + (_host != null ? _host.Rev : -1) + " broadcast_snap=1");
+                }
+            }
+            catch (Exception e) { GameBridge.Log("v2_manual_refresh fail err=" + e.GetType().Name); }
+        }
+
         private static void PumpHandshake()
         {
             try
@@ -2276,6 +2733,46 @@ namespace RoomPreview
                         _timerSnaps++;
                         _lastTimerSnapAt = DateTime.UtcNow;
                         SendSnapshot("timer" + _timerSnaps);
+                    }
+                    try { PumpPatchResend(); } catch { }
+                }
+                try { PumpIconRequests(); } catch { }
+            }
+            catch { }
+        }
+
+        // d320: if a peer's avatar never arrived (ICON chunk set lost on relay), ask for it periodically.
+        // Works both ways: host asks each guest missing from _peerIcons; guest asks the host.
+        private static void PumpIconRequests()
+        {
+            try
+            {
+                if (!HasRealPeer()) return;
+                DateTime now = DateTime.UtcNow;
+                if (now < _iconReqAt) return;
+                if (IsGuest)
+                {
+                    ulong hp = SnapP2P.SyncPeer;
+                    if (hp == 0) return;
+                    string hh = SnapP2P.Hash8(hp);
+                    if (_peerIcons.ContainsKey(hh)) return;
+                    _iconReqAt = now.AddSeconds(4);
+                    SendRv2(new ProtocolMessage { Type = "ICONQ" }, hp);
+                    if (now >= _iconReqLogAt) { _iconReqLogAt = now.AddSeconds(4); GameBridge.Log("icon_req to=" + hh); }
+                }
+                else
+                {
+                    ulong[] peers = SnapP2P.PeerSnapshot();
+                    for (int i = 0; i < peers.Length; i++)
+                    {
+                        ulong p = peers[i];
+                        if (p == 0) continue;
+                        string ph = SnapP2P.Hash8(p);
+                        if (_peerIcons.ContainsKey(ph)) continue;
+                        _iconReqAt = now.AddSeconds(4);
+                        SendRv2(new ProtocolMessage { Type = "ICONQ" }, p);
+                        if (now >= _iconReqLogAt) { _iconReqLogAt = now.AddSeconds(4); GameBridge.Log("icon_req to=" + ph); }
+                        break;
                     }
                 }
             }
@@ -2430,7 +2927,7 @@ namespace RoomPreview
         {
             if (_pendingLocalAddAt.Count == 0) return;
             if (_applying || Rebuilding) return;
-            if (IsGuest && !_snapReceived)
+            if (IsGuest && !_snapReceived && !_rp2SnapReady)
             {
                 // d287: do NOT age out pending local adds while the first SNAP is still on its way.
                 // d286: SNAP arrived 15.7s late -> the first 3 adds hit the 8s timeout and were dropped.
@@ -2462,8 +2959,20 @@ namespace RoomPreview
                 // still re-emits after a timeout, so this only reduces churn)
                 if ((now - first).TotalSeconds > 15.0)
                 {
-                    _pendingLocalAddAt.Remove(id);
-                    GameBridge.Log("v2_add_timeout id=" + id);
+                    // d320: never drop a local add just because its parent's confirmation is slow (relay stall: root op
+                    // took 43s while children aged out at 15s and were never resent). Keep waiting while the item still
+                    // exists locally; re-arm timer, log throttled.
+                    object keepH = null; try { keepH = GetHandlerById(id); } catch { }
+                    object keepD = keepH != null ? GameBridge.Prop(keepH, "UserRoomItemPlacementData") : null;
+                    if (keepD == null) { try { keepD = FindUrdData(id); } catch { } }
+                    if (keepD == null)
+                    {
+                        _pendingLocalAddAt.Remove(id);
+                        GameBridge.Log("v2_add_timeout id=" + id + " why=gone");
+                        continue;
+                    }
+                    _pendingLocalAddAt[id] = now;
+                    if (now >= _addTimeoutLogAt) { _addTimeoutLogAt = now.AddSeconds(30); GameBridge.Log("v2_add_timeout id=" + id + " wait=1"); }
                     continue;
                 }
                 object h = GetHandlerForLocalAdd(id);
@@ -2511,7 +3020,8 @@ namespace RoomPreview
                     { _localNewKey[id] = key; _localNewSeenAt[id] = now; next.Add(id); continue; }
                     if ((now - seenAt).TotalMilliseconds < 180) { next.Add(id); continue; }
                     string sub;
-                    if (_localSubmitted.TryGetValue(id, out sub) && sub == key) { _pendingLocalAddAt.Remove(id); continue; }
+                    // d326: an Add for this id is already in flight (host has not confirmed it yet); never emit a second Add.
+                    if (_localSubmitted.TryGetValue(id, out sub)) { _pendingLocalAddAt.Remove(id); continue; }
                     object h = GetHandlerById(id);
                     AdoptHandlerDataIntoUrd(id, h, r, "local_add");
                     _customCache[id] = cp;
@@ -2539,7 +3049,7 @@ namespace RoomPreview
                 // this). Do NOT test now < _watchAt here: it is always true and disables every watcher pass.
                 if (now < _watchSuppressUntil) return;
                 if (_applying || Rebuilding) return;
-                if (IsGuest && !_snapReceived) return;
+                if (IsGuest && !_snapReceived && !_rp2SnapReady) return;
                 if (GuestOpsHold()) return;
                 RoomDocument doc = Doc;
                 if (doc == null) return;
@@ -2621,7 +3131,13 @@ namespace RoomPreview
                         }
                         if ((now - seenAt).TotalMilliseconds < 250) continue;
                         string subKey;
-                        if (_localSubmitted.TryGetValue(id, out subKey) && subKey == key) continue;
+                        if (_localSubmitted.TryGetValue(id, out subKey))
+                        {
+                            // d326: Add already submitted and unconfirmed (doc has no id yet). Do not re-emit Add when the
+                            // local item is moved (23:42 session: one item moved -> v2_local_add watch_add x7 seq=1..7);
+                            // wait for the host confirmation, then the update loop below emits the latest transform.
+                            continue;
+                        }
                         // enrich custom & emit add
                         string cp = CustomPayloadOf(id);
                         _customCache[id] = cp;
@@ -2640,7 +3156,8 @@ namespace RoomPreview
                         EmitLocal(OpKind.Add, r, id, "watch_add");
                     }
                 }
-                // local updates
+                // local updates (d327: cap new update ops per 100ms pass)
+                int updSent = 0;
                 for (int i = 0; i < curList.Count; i++)
                 {
                     string id = curList[i].Key;
@@ -2655,9 +3172,13 @@ namespace RoomPreview
                     string subKey;
                     if (_localSubmitted.TryGetValue(id, out subKey) && subKey == key)
                     {
-                        if ((now - _localUpdAt.GetValueOrDefault(id, DateTime.MinValue)).TotalMilliseconds > 1500) _localSubmitted.Remove(id);
+                        // d327: 1.5s -> 12s. When the host PATCH for this value was late/lost, the old 1.5s expiry minted a
+                        // brand-new seq for the SAME value every 1.5s (23:59-00:13 session: 5080 update ops, 4594 pending,
+                        // tx queue trims, host PATCH starved). Keep the existing pending seq; PumpPendingOps re-sends it.
+                        if ((now - _localUpdAt.GetValueOrDefault(id, DateTime.MinValue)).TotalMilliseconds > 12000) _localSubmitted.Remove(id);
                         else continue;
                     }
+                    if (updSent >= 6) continue;
                     _localUpdAt[id] = now;
                     _localSubmitted[id] = key;
                     // custom: doc value, unless a confirmed local custom change is pending for this id
@@ -2667,6 +3188,8 @@ namespace RoomPreview
                     r.CustomPayload = cp; r.CustomHash = HashPayload(cp);
                     GameBridge.Log("v2_local_upd id=" + id + " from=" + StructKey(dr) + " to=" + key);
                     EmitLocal(OpKind.Update, r, id, "watch_upd");
+                    updSent++;
+                    try { NoteLocalUpdBurst(now); } catch { }
                 }
                 // local deletes (doc has id but URD no longer does)
                 List<string> delNow = null;
@@ -2754,7 +3277,7 @@ namespace RoomPreview
         {
             try
             {
-                if (!_engineInit || IsGuest && !_snapReceived) return;
+                if (!_engineInit || (IsGuest && !_snapReceived && !_rp2SnapReady)) return;
                 if (_applying || Rebuilding) return;
                 if (GuestOpsHold()) return;
                 RoomDocument doc = Doc;
@@ -3032,7 +3555,10 @@ namespace RoomPreview
             // custom materials: apply only when payload changes (or cached not applied yet)
             ApplyCustomIfNeeded(id, r);
 
-            if (h != null && IsLiveHandlerObj(h) && pl != null)
+            // d320: parent handler not settled yet -> defer this child's refresh/attach so it never attaches to a
+            // parent that has not been positioned/parented yet (transient wrong world position on the guest).
+            bool parentPending = !string.IsNullOrEmpty(r.ParentId) && _pendingCreates.ContainsKey(r.ParentId) && !_rendered.ContainsKey(r.ParentId);
+            if (h != null && IsLiveHandlerObj(h) && pl != null && !parentPending)
             {
                 RefreshVisual(id, h, pl, r, why);
                 // d294: native UpdatePosition / UpdateRotation / ApplyScale may clamp or rewrite the
@@ -3061,7 +3587,7 @@ namespace RoomPreview
             {
                 // d297: pl!=null && h==null (URD record exists but no handler) needs a prompt retry, not 2.5s.
                 if (!_pendingCreates.ContainsKey(id))
-                    _pendingCreates[id] = DateTime.UtcNow.AddMilliseconds(pl != null && h == null ? 250 : 2500);
+                    _pendingCreates[id] = DateTime.UtcNow.AddMilliseconds(pl != null && h == null ? 250 : (parentPending ? 250 : 2500));
             }
         }
 
@@ -3583,6 +4109,13 @@ namespace RoomPreview
                     _pendingCreates[id] = now.AddMilliseconds(800);
                     continue;
                 }
+                if (!string.IsNullOrEmpty(r.ParentId) && _pendingCreates.ContainsKey(r.ParentId) && !_rendered.ContainsKey(r.ParentId))
+                {
+                    // d320: wait for the parent to be refreshed/attached first; otherwise the child is positioned relative
+                    // to a parent handler that is still at its default transform (logged wpos matched local, not nested).
+                    _pendingCreates[id] = now.AddMilliseconds(250);
+                    continue;
+                }
                 if (h != null && IsLiveHandlerObj(h) && pl != null && HandlerReadyForVisual(id, h))
                 {
                     if (DateTime.UtcNow >= _watchSuppressUntil)
@@ -3832,20 +4365,38 @@ namespace RoomPreview
                     if (_opLastSent.Count > 0) { _opLastSent.Clear(); _opTries.Clear(); }
                     return;
                 }
-                DateTime now = DateTime.UtcNow;
+                // d327: collapse pending Update ops per id to the newest seq (Add/Delete are always considered) and
+                // cap frames per pump. 00:09-00:13 session: 4594 pending seqs were all re-sent every 0.9s/3s -> tens of
+                // thousands of OP frames, v2_tx_trim drop-outs, host PATCH starved (last host-origin patch 00:10:16).
+                var newestUpd = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
                 for (int i = 0; i < pend.Count; i++)
                 {
+                    PlacementOp q = pend[i];
+                    if (q == null || q.Kind != OpKind.Update) continue;
+                    string qid = q.Id ?? "";
+                    long cur;
+                    if (!newestUpd.TryGetValue(qid, out cur) || q.Seq > cur) newestUpd[qid] = q.Seq;
+                }
+                DateTime now = DateTime.UtcNow;
+                int sent = 0;
+                for (int i = 0; i < pend.Count && sent < 12; i++)
+                {
                     PlacementOp op = pend[i];
+                    if (op == null) continue;
+                    if (op.Kind == OpKind.Update)
+                    {
+                        long ns;
+                        if (newestUpd.TryGetValue(op.Id ?? "", out ns) && ns != op.Seq) continue;
+                    }
                     DateTime last; int tries;
-                    if (!_opLastSent.TryGetValue(op.Seq, out last)) { _opLastSent[op.Seq] = now; _opTries[op.Seq] = 1; SendRv2(Protocol.Op(op)); continue; }
+                    if (!_opLastSent.TryGetValue(op.Seq, out last)) { _opLastSent[op.Seq] = now; _opTries[op.Seq] = 1; SendRv2(Protocol.Op(op)); sent++; continue; }
                     _opTries.TryGetValue(op.Seq, out tries);
                     if (tries < 1) tries = 1;
                     int waitMs = tries >= 8 ? 3000 : 900;
                     if ((now - last).TotalMilliseconds < waitMs) continue;
                     if (tries >= 8)
                     {
-                        // d306: d305 was: log + RequestResync + tries=1 every 7.2s (unbounded resync storm).
-                        // Now: log once at 8, retry the op at 3s cadence, resync at most once per 8s.
+                        // d306: log once at 8, retry the op at 3s cadence, resync at most once per 8s.
                         if (tries == 8)
                         {
                             GameBridge.Log("v2_op_pending_timeout seq=" + op.Seq + " id=" + op.Id);
@@ -3858,10 +4409,12 @@ namespace RoomPreview
                         }
                         _opLastSent[op.Seq] = now;
                         SendRv2(Protocol.Op(op));
+                        sent++;
                         continue;
                     }
                     tries++; _opTries[op.Seq] = tries; _opLastSent[op.Seq] = now;
                     SendRv2(Protocol.Op(op));
+                    sent++;
                 }
                 if (_opLastSent.Count > 256 || _opTries.Count > 256) PruneOpTrack(pend);
             }
@@ -4002,6 +4555,7 @@ namespace RoomPreview
                 try { HostUrdTick(); } catch { }
                 EnsureEngine();
                 if (!_engineInit) return;
+                try { ManualRefreshTick(); } catch { }
                 try { PumpTx(); } catch { }
                 try { PumpHandshake(); } catch { }
                 try { PumpTx(); } catch { }
@@ -4035,15 +4589,12 @@ namespace RoomPreview
                     _opPumpAt = now.AddMilliseconds(300);
                     PumpPendingOps();
                 }
-                if (IsGuest && _snapReceived && (now - _lastSyncCheckAt).TotalSeconds > 4.0)
+                if (IsGuest && (_snapReceived || _rp2SnapReady) && (now - _lastSyncCheckAt).TotalSeconds > 4.0)
                 {
+                    // d323: lightweight REV heartbeat instead of a full RESYNC every 4s (host answers with patches only
+                    // when the reported rev is behind); RESYNC stays for op_timeout / gap / epoch mismatch.
                     _lastSyncCheckAt = now;
-                    if (_guest != null)
-                    {
-                        ProtocolMessage cm = Protocol.Resync(_guest.Rev);
-                        cm.Set("ep", _hostEpoch ?? "");
-                        SendRv2(cm);
-                    }
+                    if (_guest != null) SendRevAck(true);
                 }
             }
             catch (Exception e)

@@ -44,6 +44,17 @@ namespace RoomPreviewV2.Core
             return list;
         }
 
+        // d328: manual refresh drops unconfirmed UPDATE ops (keeps Add/Delete); returns how many were removed.
+        public int ClearPendingUpdates()
+        {
+            List<long> drop = null;
+            foreach (var kv in _pending)
+                if (kv.Value != null && kv.Value.Kind == OpKind.Update) (drop ?? (drop = new List<long>())).Add(kv.Key);
+            if (drop == null) return 0;
+            for (int i = 0; i < drop.Count; i++) _pending.Remove(drop[i]);
+            return drop.Count;
+        }
+
         public PlacementOp SubmitAdd(PlacementRecord rec) { return Submit(OpKind.Add, rec, null); }
         public PlacementOp SubmitUpdate(PlacementRecord rec) { return Submit(OpKind.Update, rec, null); }
         public PlacementOp SubmitDelete(string id) { return Submit(OpKind.Delete, null, id); }

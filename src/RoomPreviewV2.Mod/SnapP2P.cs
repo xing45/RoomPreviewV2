@@ -19,6 +19,9 @@ namespace RoomPreview
         private const int MaxPacketsPerFrame = 512;
         private const int SendIntervalMs = 20;
         private const int GuestTimeoutSec = 120;
+        private const int GuestHelloMax = 60;          // d319: was 5; d321: 30 -> 60 (long relay blackouts)
+        private const int GuestHelloIntervalSec = 3;   // d319: was 2s
+        private const int GuestFailReqSec = 10;        // d319: periodic SNAP_FAIL while snapshot incomplete
         private const int MaxGuests = 3; // d314: host + up to 3 guests (Steam lobby MaxPlayers=4)
 
         private enum Role { None, Host, Guest }
@@ -43,6 +46,8 @@ namespace RoomPreview
         // d316: per-peer last received packet time (any P2P packet). Used by the lobby-drop grace: Steam lobby
         // membership can vanish while the SteamNetworking P2P link keeps flowing heartbeats -> keep the peer.
         private static readonly Dictionary<ulong, DateTime> _peerRxAt = new Dictionary<ulong, DateTime>();
+        // d322: recently-known host peers (TTL 120s) — accepted across Steam lobby member-view flaps even after HostRemovePeer.
+        private static readonly Dictionary<ulong, DateTime> _recentPeers = new Dictionary<ulong, DateTime>();
         private static readonly Dictionary<ulong, DateTime> _lastSentDoneAt = new Dictionary<ulong, DateTime>();
         private static readonly HashSet<ulong> _ackPeers = new HashSet<ulong>();
         private static readonly HashSet<ulong> _resendArmed = new HashSet<ulong>();
@@ -90,6 +95,10 @@ namespace RoomPreview
         }
         public static bool HasPeer => _syncPeer != 0 || PeerCount > 0;
         public static void SetSyncPeer(ulong p) { if (p != 0) _syncPeer = p; }
+        public static ulong[] PeerSnapshot()
+        {
+            try { return new List<ulong>(_peers).ToArray(); } catch { return new ulong[0]; }
+        }
         // d316: P2P liveness helpers for the Steam-lobby-drop grace.
         public static bool IsKnownPeer(ulong peer) { try { return peer != 0 && _peers.Contains(peer); } catch { return false; } }
         public static double PeerRxAgeSec(ulong peer)
@@ -119,6 +128,7 @@ namespace RoomPreview
         private static int _helloTries;
         private static bool _helloOk;
         private static DateTime _nextHelloAt = DateTime.MinValue;
+        private static DateTime _nextFailReqAt = DateTime.MinValue;
         private static int _bytesRecv;
         private static int _chunkPos = -1;
         private static int _missingChunks;
@@ -223,6 +233,7 @@ namespace RoomPreview
             _resendLeft = 0;
             _resendTotal = 0;
             _deadline = DateTime.UtcNow.AddSeconds(GuestTimeoutSec);
+            _nextFailReqAt = DateTime.UtcNow.AddSeconds(8);
             P3Link.NoteGuestBegin(lobbyId);
 
             SendHello();
@@ -237,8 +248,8 @@ namespace RoomPreview
                 "HELLO|" + FurnitureSync.Token + "|dv=1|mod=1|sha=" + FurnitureSync.BuildSha8), "hello");
             if (ok) _helloOk = true;
             Log("hello_send n=" + _helloTries + " ok=" + (ok ? 1 : 0));
-            _nextHelloAt = DateTime.UtcNow.AddSeconds(2);
-            if (_helloTries >= 5 && !_helloOk) Fail("hello_send_fail");
+            _nextHelloAt = DateTime.UtcNow.AddSeconds(GuestHelloIntervalSec);
+            if (_helloTries >= GuestHelloMax && !_helloOk) Fail("hello_send_fail");
         }
 
         public static void Tick()
@@ -257,6 +268,11 @@ namespace RoomPreview
                     _awaitResend = false;
                     _awaitUntil = DateTime.MinValue;
                     Log("snap_rearm_expire owner=" + Hash8(_resendOwner) + " left=" + _rearmLeft);
+                    // d322: resend wait after snap_timeout expired -> report failure now.
+                    try { Toast("房间数据没传过来"); } catch { }
+                    try { P3Link.OnGuestFail("timeout"); } catch { }
+                    _toastUntil = DateTime.MinValue;
+                    return;
                 }
                 bool needDrain = _role != Role.None || _recvActive || SessionGate.Active || _awaitResend;
             if (!needDrain) return;
@@ -313,6 +329,14 @@ namespace RoomPreview
                     byte[] ping = Encoding.ASCII.GetBytes("RT2PING");
                     if (_role == Role.Host)
                     {
+                        // d321: even if the peer table is empty (HELLO lost, only SNAP_FAIL/SNAP_OK seen), keep the last
+                        // known remote alive with heartbeats so its peer_silent watchdog never fires on a live session.
+                        if (_peers.Count == 0)
+                        {
+                            ulong lr = _lastRecvPeer;
+                            ulong selfp = 0; try { selfp = ManagedSteam.SelfId(); } catch { }
+                            if (lr != 0 && lr != selfp && SendLogged(lr, ping, "ping")) _hbTx++;
+                        }
                         foreach (ulong hp in _peers)
                         {
                             if (hp == 0) continue;
@@ -343,10 +367,26 @@ namespace RoomPreview
             }
 
                 if (_role == Role.Guest && _recvActive && !_gotHeader &&
-                    _helloTries < 5 && DateTime.UtcNow >= _nextHelloAt)
+                    _helloTries < GuestHelloMax && DateTime.UtcNow >= _nextHelloAt)
                 {
                     SendHello();
                     if (!_recvActive) return;
+                }
+
+                // d319: header arrived but body/incomplete snapshot stalled (Steam relay), periodically poke the
+                // host with SNAP_FAIL so it force-resends instead of both sides waiting for the 120s timeout.
+                if (_role == Role.Guest && _recvActive &&
+                    (!_gotHeader || _expectedLen < 0 || _recvLen < _expectedLen) &&
+                    DateTime.UtcNow >= _nextFailReqAt)
+                {
+                    _nextFailReqAt = DateTime.UtcNow.AddSeconds(GuestFailReqSec);
+                    ulong rq = _ownerId != 0 ? _ownerId : _syncPeer;
+                    if (rq != 0)
+                    {
+                        SendText(rq, "SNAP_FAIL");
+                        Log("snap_fail_req owner=" + Hash8(rq) + " recv=" + _recvLen + "/" +
+                            (_expectedLen < 0 ? "-" : _expectedLen.ToString()));
+                    }
                 }
 
                 if (_role == Role.Host && !ManagedSteam.P2PCallbackReady &&
@@ -362,16 +402,25 @@ namespace RoomPreview
                     int total = _bytesRecv;
                     Log("snap_timeout recv=" + _recvLen + "/" + (_expectedLen < 0 ? "-" : _expectedLen.ToString()) +
                         " bytes=" + total);
+                    bool waitResend = false;
                     try
                     {
                         _resendOwner = _ownerId != 0 ? _ownerId : _lastRecvPeer;
                         _awaitResend = _resendOwner != 0 && _rearmLeft > 0 && _lobbyId != 0;
-                        if (_awaitResend) { _rearmLeft--; _awaitUntil = DateTime.UtcNow.AddSeconds(15); SendText(_resendOwner, "SNAP_FAIL"); }
+                        if (_awaitResend) { _rearmLeft--; _awaitUntil = DateTime.UtcNow.AddSeconds(20); SendText(_resendOwner, "SNAP_FAIL"); waitResend = true; }
                         Log("snap_rearm_arm via=timeout owner=" + Hash8(_resendOwner) + " left=" + _rearmLeft);
                     }
-                    catch { }
+                    catch { waitResend = false; }
                     CleanupRecv(true);
                     _role = Role.None;
+                    if (waitResend)
+                    {
+                        // d322: don't fail/leave immediately. The old code armed _awaitResend and then called OnGuestFail
+                        // right away, which reset the wait state and left the lobby before the host's resend could land
+                        // (21:51:38.876 timeout vs host resend 21:51:44; previous rounds had the same hole).
+                        Log("snap_timeout_wait owner=" + Hash8(_resendOwner) + " ms=20000");
+                        return;
+                    }
                     if (total == 0) Log("snap_fail reason=recv_zero");
                     Toast("房间数据没传过来");
                     P3Link.OnGuestFail(total == 0 ? "recv_zero" : "timeout");
@@ -404,9 +453,38 @@ namespace RoomPreview
                 return false;
             }
             _peers.Add(peer);
+            TouchRecentPeer(peer);
             if (_syncPeer == 0 || (self != 0 && _syncPeer == self) || !_peers.Contains(_syncPeer)) _syncPeer = peer;
             Log("p2p_peer_add n=" + _peers.Count + " peer=" + ManagedSteam.Mask(peer) + " hash=" + Hash8(peer));
             return true;
+        }
+
+        private static bool IsRecentPeer(ulong peer, double maxAgeSec = 120.0)
+        {
+            try
+            {
+                DateTime at;
+                if (peer == 0 || !_recentPeers.TryGetValue(peer, out at)) return false;
+                return (DateTime.UtcNow - at).TotalSeconds <= maxAgeSec;
+            }
+            catch { return false; }
+        }
+
+        private static void TouchRecentPeer(ulong peer)
+        {
+            try
+            {
+                if (peer == 0) return;
+                _recentPeers[peer] = DateTime.UtcNow;
+                if (_recentPeers.Count > 16)
+                {
+                    DateTime cut = DateTime.UtcNow.AddSeconds(-300);
+                    var old = new List<ulong>();
+                    foreach (var kv in _recentPeers) if (kv.Value < cut) old.Add(kv.Key);
+                    for (int i = 0; i < old.Count; i++) _recentPeers.Remove(old[i]);
+                }
+            }
+            catch { }
         }
 
         private static void HostRemovePeer(ulong peer, string why)
@@ -446,6 +524,7 @@ namespace RoomPreview
                 _resendArmed.Clear();
                 _lastSentDoneAt.Clear();
                 _peerRxAt.Clear();
+                _recentPeers.Clear();
                 _resendLeft = 0;
                 _sendBuf = null;
                 _sendPos = 0;
@@ -473,6 +552,7 @@ namespace RoomPreview
             _resendArmed.Clear();
             _lastSentDoneAt.Clear();
             _peerRxAt.Clear();
+            _recentPeers.Clear();
             _nextTickSend = DateTime.MinValue;
             _acceptRetryPeer = 0;
             _acceptRetryLeft = 0;
@@ -483,6 +563,7 @@ namespace RoomPreview
             _resendLeft = 0;
             _resendTotal = 0;
             _nextHelloAt = DateTime.MinValue;
+            _nextFailReqAt = DateTime.MinValue;
             _bytesRecv = 0;
             _sendDiag = 0;
             _recvDiag = 0;
@@ -821,7 +902,19 @@ namespace RoomPreview
             if (_role == Role.Host)
             {
                 // d316: known P2P peers stay accepted even if Steam lobby membership view dropped (lobby blip).
-                if (_lobbyId != 0 && !ManagedSteam.IsLobbyMember(_lobbyId, remote) && !_peers.Contains(remote)) return;
+                // d322: also allow recently-known peers (120s) — after a lobby-view flap removed them from _peers the
+                // IsLobbyMember gate used to return first, so d321's HostAddPeer-on-any-packet never ran.
+                if (_lobbyId != 0 && !ManagedSteam.IsLobbyMember(_lobbyId, remote) && !_peers.Contains(remote) && !IsRecentPeer(remote)) return;
+                TouchRecentPeer(remote);
+                // d321: register the peer on ANY packet from a lobby member, not only P2P HELLO. A stalled relay can
+                // swallow every HELLO while SNAP_FAIL/SNAP_OK still arrive; without a _peers entry the host sent no
+                // heartbeats (hb tx=0) and HasRealPeer() stayed false, so the guest's 15s peer_silent watchdog kicked a
+                // perfectly healthy session 7s after it entered edit (2026-12-19 21:40:23->30).
+                if (!_peers.Contains(remote))
+                {
+                    if (!HostAddPeer(remote)) return;
+                    try { ManagedSteam.P2PAccept(remote); } catch { }
+                }
                 if (IsText(buf, n, "SNAP_OK"))
                 {
                     _ackPeers.Add(remote);
@@ -1368,7 +1461,10 @@ namespace RoomPreview
                 }
                 else
                 {
-                    _resendLeft = 2;
+                    // d319: was 2 resends (5s/10s). In a Steam-relay stall the guest got the header but not the
+                    // body for ~112s while the host had stopped resending. Keep resending every 5s until SNAP_OK
+                    // or peer removal (covers the guest's 120s wait window).
+                    _resendLeft = 24;
                     _resendAt = DateTime.UtcNow.AddSeconds(5);
                 }
             }
