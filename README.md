@@ -5,7 +5,6 @@
 - 适用游戏版本：**gogh 4.1.2**（游戏更新后需要重新适配）
 - 当前版本：**d318**（`RoomPreviewV2.dll`，691,200 字节，SHA256 前 12 位 `36C5DDCA8917`，MVID/握手 `c98ac4d9`）
 - 人数：最多 **4 人**（房主 + 3 位客人），Steam 私人大厅 + P2P
-![Uploading b6a75b8d3dad2d595591c50fc84f5f28.png…]()
 
 ## 安装
 
