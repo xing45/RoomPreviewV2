@@ -500,6 +500,26 @@ namespace RoomPreview
         // Align the join panel's top-right pivot with the top-left of Layout_Room (the grey "房间" capsule),
         // 24px to its left. Uses world positions (TransformPoint + prt.position) so it is independent of the
         // panel parent's rect/pivot/anchor quirks (d285r computed y=-790 via parent rect.yMax -> panel off-screen).
+        // d329: the game's UI side-swap setting (UiSettingsData.SideSwapMode) mirrors the room UI and moves
+        // Layout_Room (the grey "房间" capsule) to the LEFT edge of the screen. The panel used to always open
+        // to the capsule's LEFT, so in swapped mode its 500-wide body sat completely off-screen and only the
+        // right border peeked out at the screen edge. Detect which half the capsule is in and mirror.
+        private static bool RuMenuOnLeft(RectTransform layoutRt)
+        {
+            try
+            {
+                if (layoutRt == null) return false;
+                Vector3 wp = layoutRt.TransformPoint(layoutRt.rect.center);
+                Canvas c = null;
+                try { c = layoutRt.GetComponentInParent<Canvas>(); } catch { }
+                Camera cam = null;
+                try { if (c != null && c.renderMode != RenderMode.ScreenSpaceOverlay) cam = c.worldCamera; } catch { }
+                Vector2 sp = RectTransformUtility.WorldToScreenPoint(cam, wp);
+                return sp.x < Screen.width * 0.5f;
+            }
+            catch { return false; }
+        }
+
         private void RuAlignPanelToRoom()
         {
             try
@@ -507,9 +527,6 @@ namespace RoomPreview
                 if (_ruPanel == null) return;
                 RectTransform prt = _ruPanel.GetComponent<RectTransform>();
                 if (prt == null) return;
-                prt.anchorMin = new Vector2(1f, 1f);
-                prt.anchorMax = new Vector2(1f, 1f);
-                prt.pivot = new Vector2(1f, 1f);
                 RectTransform layoutRt = _ruLayoutRt;
                 if (layoutRt == null)
                 {
@@ -527,17 +544,28 @@ namespace RoomPreview
                 }
                 if (layoutRt == null)
                 {
+                    prt.anchorMin = new Vector2(1f, 1f);
+                    prt.anchorMax = new Vector2(1f, 1f);
+                    prt.pivot = new Vector2(1f, 1f);
                     prt.anchoredPosition = new Vector2(-104f, -80f);
                     return;
                 }
-                Vector3 target = layoutRt.TransformPoint(new Vector3(layoutRt.rect.xMin - 24f, layoutRt.rect.yMax, 0f));
+                // pivot/anchor on the capsule side: right edge when the menu is on the right, left edge when swapped
+                bool onLeft = RuMenuOnLeft(layoutRt);
+                float px = onLeft ? 0f : 1f;
+                prt.anchorMin = new Vector2(px, 1f);
+                prt.anchorMax = new Vector2(px, 1f);
+                prt.pivot = new Vector2(px, 1f);
+                Vector3 target = onLeft
+                    ? layoutRt.TransformPoint(new Vector3(layoutRt.rect.xMax + 24f, layoutRt.rect.yMax, 0f))
+                    : layoutRt.TransformPoint(new Vector3(layoutRt.rect.xMin - 24f, layoutRt.rect.yMax, 0f));
                 Vector3 cur = prt.position;
                 prt.position = new Vector3(target.x, target.y, cur.z);
                 Vector2 ap = prt.anchoredPosition;
                 if (float.IsNaN(_ruLastAlignY) || Math.Abs(_ruLastAlignY - ap.y) > 0.5f)
                 {
                     _ruLastAlignY = ap.y;
-                    RuLog("panel_align y=" + ap.y.ToString("0.#") + " x=" + ap.x.ToString("0.#") +
+                    RuLog("panel_align side=" + (onLeft ? "left" : "right") + " y=" + ap.y.ToString("0.#") + " x=" + ap.x.ToString("0.#") +
                           " top=Layout_Room_top world=(" + target.x.ToString("0") + "," + target.y.ToString("0") + ")");
                 }
             }
