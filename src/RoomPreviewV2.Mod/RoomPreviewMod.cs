@@ -62,6 +62,9 @@ namespace RoomPreview
         private bool _diagBlockLogged;
         private bool _saveIntentPrev;
         private bool _selectSceneActive;
+        // d329: title-screen "click the mouse to continue" hint (non-blocking).
+        private float _titleHintAt;
+        private float _titleHintSeenAt;
 
         // d285u: single mod watchdog. Furniture scanning / sync / P2P transmission only run while a room is
         // being hosted or joined/connected (or the session is exiting). Idle (no room) => nothing runs.
@@ -648,6 +651,21 @@ namespace RoomPreview
         // 1) a CreateLobby callback arriving after we cancelled (left edit / reset) is an orphan -> leave it;
         // 2) a join attempt that entered a lobby but never got a guest session (SNAP_FAIL / timeout / self-join)
         //    must not leave _joinedLobbyId dangling (UI showed "已加入/人数 1/2" forever and close did nothing).
+        // d329: S_TitleScene = the "gogh" logo screen. Its timing sequence waits on a full-screen click layer
+        // (TitleSequenceNextRequest): nothing moves until the player clicks the mouse once. After our flows
+        // push the game to the title scene (own_return title_push) players who don't know that just stare at
+        // the logo, so show a non-blocking hint "点一下鼠标继续" while the title scene is active.
+        private void TitleClickHintTick(string scene)
+        {
+            if (scene != "S_TitleScene") { _titleHintSeenAt = 0f; return; }
+            _titleHintSeenAt = Time.unscaledTime;
+            if (Time.unscaledTime < _titleHintAt) return;
+            _titleHintAt = Time.unscaledTime + 2f;
+            if (EnterOverlay.Visible) return;   // never clobber a full/keep overlay of the return flow
+            MLog("title_click_hint");
+            EnterOverlay.ShowClickHint("点一下鼠标继续");
+        }
+
         private void JoinStateSanity()
         {
             if (DateTime.UtcNow < _nextJoinSanityAt) return;
@@ -1062,6 +1080,7 @@ namespace RoomPreview
 
                 try { NativeUiTick(); } catch { }
                 try { RoomUiTick(); } catch { }
+                try { TitleClickHintTick(sceneNow); } catch { }
                 try { JoinStateSanity(); } catch { }
 
                 EnsureNotStuck();

@@ -1372,7 +1372,7 @@ namespace RoomPreview
             catch { }
         }
 
-        public static void CtorProbe() { GameBridge.Log("v2_build=" + BuildSha8 + " proto=" + Protocol.Version + " engine=coredoc rel=d328"); }
+        public static void CtorProbe() { GameBridge.Log("v2_build=" + BuildSha8 + " proto=" + Protocol.Version + " engine=coredoc rel=d329"); }
         public static void DumpZoneListOnce() { }
         public static void PurgeClones() { }
         public static void NoteUnknownPrefix() { NoteUnknownPrefix(null); }

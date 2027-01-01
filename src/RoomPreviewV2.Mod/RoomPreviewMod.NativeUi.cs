@@ -250,6 +250,7 @@ namespace RoomPreview
                     if (Time.unscaledTime >= _nuNextStateAt)
                     {
                         _nuNextStateAt = Time.unscaledTime + 0.15f;
+                        NuPlacePanelSide();
                         NuApplyState();
                         NuTickAvatarUi();
                     }
@@ -290,6 +291,7 @@ namespace RoomPreview
             _nuState = 0;
             _nuEntry = null;
             _nuPanel = null;
+            _nuPanelSideX = float.NaN;
             _nuAvatarBar = null;
             _nuEntryPillRt = null;
             _nuEntryStatusTmp = null;
@@ -948,6 +950,8 @@ namespace RoomPreview
 
             _nuEntry = bar;
             _nuPanel = panel;
+            _nuPanelSideX = float.NaN;
+            NuPlacePanelSide();   // d329: mirror to the left when UI side-swap puts the entry bar on the left
 
             // ---- labels ----
             Color colDim = new Color(0.76f, 0.82f, 0.88f, 1f);
@@ -1339,10 +1343,59 @@ namespace RoomPreview
             try { if (_nuPanel != null) _nuPanel.SetActive(open); } catch { }
             if (open)
             {
+                NuPlacePanelSide();
                 try { if (_nuPanel != null) _nuPanel.transform.SetAsLastSibling(); } catch { }
                 NuApplyState(true);
             }
             NuLog("panel=" + (open ? "open" : "close"));
+        }
+
+        // ---- d329: UI 左右互换 (side-swap) support for the edit-scene panel ----
+        // The game's setting mirrors the edit header (TopRightLayout, which holds the "联机装修" entry pill)
+        // to the LEFT edge. That pill is a child of the HLG so it moves by itself, but our panel is anchored
+        // top-right of the edit Body and stayed on the right - on the opposite side of the entry. Detect
+        // which half of the screen the entry pill sits in and mirror the panel there (same rule as
+        // RoomUi.RuMenuOnLeft for the room 《联机》 join panel; re-checked every tick so toggling the setting
+        // mid-session flips the panel automatically).
+        private float _nuPanelSideX = float.NaN;
+
+        private bool NuEntryOnLeft()
+        {
+            try
+            {
+                Transform t = _nuEntryPillRt != null ? (Transform)_nuEntryPillRt : (_nuEntry != null ? _nuEntry.transform : null);
+                if (t == null) return false;
+                RectTransform rt = t as RectTransform;
+                Vector3 wp = rt != null ? rt.TransformPoint(rt.rect.center) : t.position;
+                Canvas c = null;
+                try { c = t.GetComponentInParent<Canvas>(); } catch { }
+                Camera cam = null;
+                try { if (c != null && c.renderMode != RenderMode.ScreenSpaceOverlay) cam = c.worldCamera; } catch { }
+                Vector2 sp = RectTransformUtility.WorldToScreenPoint(cam, wp);
+                return sp.x < Screen.width * 0.5f;
+            }
+            catch { return false; }
+        }
+
+        private void NuPlacePanelSide()
+        {
+            try
+            {
+                if (_nuPanel == null) return;
+                RectTransform prt = _nuPanel.GetComponent<RectTransform>();
+                if (prt == null) return;
+                bool left = NuEntryOnLeft();
+                float px = left ? 0f : 1f;
+                float ax = left ? 24f : -24f;
+                if (!float.IsNaN(_nuPanelSideX) && Mathf.Abs(_nuPanelSideX - px) < 0.01f) return;
+                prt.anchorMin = new Vector2(px, 1f);
+                prt.anchorMax = new Vector2(px, 1f);
+                prt.pivot = new Vector2(px, 1f);
+                prt.anchoredPosition = new Vector2(ax, -64f);
+                _nuPanelSideX = px;
+                NuLog("panel_side side=" + (left ? "left" : "right") + " x=" + ax.ToString("0"));
+            }
+            catch { }
         }
 
         private void NuOnHostClicked()

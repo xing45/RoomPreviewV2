@@ -22,6 +22,7 @@ namespace RoomPreview
         private static Image _full;
         private static Text _fullText;
         private static GameObject _hint;
+        private static Image _hintBg;
         private static Text _hintText;
         private static Button _continueBtn;
         private static Button _stayBtn;
@@ -90,6 +91,7 @@ namespace RoomPreview
                 _full.gameObject.SetActive(false);
             }
             if (_hint != null) _hint.SetActive(true);
+            if (_hintBg != null) _hintBg.raycastTarget = true;
             if (_hintText != null) _hintText.text = text ?? "";
             if (_continueBtn != null)
             {
@@ -129,6 +131,26 @@ namespace RoomPreview
             ShowHint(text);
             if (_continueBtn != null) _continueBtn.gameObject.SetActive(false);
             _hideAt = DateTime.UtcNow.AddSeconds(3);
+        }
+
+        /// <summary>d329: bottom hint that does NOT eat mouse clicks (no raycast at all, no buttons).
+        /// Used on S_TitleScene (the "gogh" logo screen) to tell the player to click once to continue;
+        /// the title's own full-screen click layer (TitleSequenceNextRequest) must receive that click.</summary>
+        public static void ShowClickHint(string text)
+        {
+            Ensure();
+            if (_root == null) return;
+            _root.SetActive(true);
+            _root.transform.SetAsLastSibling();
+            if (_group != null) _group.blocksRaycasts = false;
+            if (_full != null) { _full.raycastTarget = false; _full.gameObject.SetActive(false); }
+            if (_hint != null) _hint.SetActive(true);
+            if (_hintBg != null) _hintBg.raycastTarget = false;
+            if (_hintText != null) _hintText.text = text ?? "";
+            if (_continueBtn != null) _continueBtn.gameObject.SetActive(false);
+            if (_stayBtn != null) _stayBtn.gameObject.SetActive(false);
+            _keep = false;
+            _hideAt = DateTime.UtcNow.AddSeconds(4);
         }
 
         public static void Tick()
@@ -336,6 +358,7 @@ namespace RoomPreview
                 Image hbg = _hint.AddComponent<Image>();
                 hbg.color = PanelBg;
                 hbg.raycastTarget = true;
+                _hintBg = hbg;
 
                 GameObject ht = TextGo(_hint.transform, "HintText", "请先返回主界面，然后点这里继续", 18, TextAnchor.MiddleLeft);
                 RectTransform htrt = ht.GetComponent<RectTransform>();
